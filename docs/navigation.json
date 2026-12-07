@@ -7,6 +7,7 @@
     "integrations/connectors/data-ingestion/etl-tools/dbt/features-and-configurations",
     "integrations/connectors/data-ingestion/etl-tools/dbt/materializations",
     "integrations/connectors/data-ingestion/etl-tools/dbt/materialization-materialized-view",
+    "integrations/connectors/data-ingestion/etl-tools/dbt/data-loss-and-destructive-operations",
     "integrations/connectors/data-ingestion/etl-tools/dbt/guides"
   ]
 }

@@ -1,0 +1,122 @@
+---
+sidebarTitle: 'Data loss and destructive operations'
+slug: /integrations/dbt/data-loss-and-destructive-operations
+description: 'Which dbt commands, flags and model configurations make dbt-clickhouse drop, replace or empty tables and materialized views'
+keywords: ['clickhouse', 'dbt', 'data loss', 'drop', 'full refresh', 'materialized views', 'exchange tables', 'safety']
+title: 'Data loss and destructive operations'
+doc_type: 'reference'
+---
+
+import { ClickHouseSupportedBadge } from "/snippets/components/ClickHouseSupported/ClickHouseSupported.jsx";
+
+<ClickHouseSupportedBadge/>
+
+This page lists every operation where dbt-clickhouse drops, replaces or empties a table or a materialized view (MV), and what data you can lose as a result. Use it to plan runs against environments that hold data you can't rebuild from the model SQL, such as production tables fed by MVs or by external writers.
+
+<Note>
+The behavior on this page was tested with `dbt-clickhouse` 1.10.4 on dbt Core 1.12.7 and ClickHouse 26.6. The DDL statements and temporary table names are implementation details, not a stable interface, and can change between releases. Use them to plan and audit runs, not as a contract. Differences in dbt v2 are listed in [dbt v2 differences](#dbt-v2).
+</Note>
+
+## Quick reference {#quick-reference}
+
+| Command or setting | Affected models | What dbt-clickhouse does | What you can lose |
+|---|---|---|---|
+| `dbt run` / `dbt build` (no flags) | `table`, `distributed_table` | Rebuilds the table from the model SQL on **every** run, swaps it in, then drops the old table. | Every row that the model SQL doesn't produce: rows written by MVs, by external inserts, or during the run. |
+| `dbt run` / `dbt build` (no flags) | `table` that is the target of a dbt-managed MV | Not rebuilt. Column changes follow `mv_on_schema_change`, which defaults to `fail` for these tables. | Nothing by default. Columns, if you set `mv_on_schema_change='sync_all_columns'`. |
+| `dbt run` / `dbt build` (no flags) | `incremental` with `incremental_strategy='legacy'` | Rebuilds the table into a new table and swaps it in on every run. | Rows inserted into the table while the run is in progress. |
+| `dbt run` / `dbt build` (no flags) | `incremental` whose existing relation is a view | Treated as a full refresh. | See `--full-refresh`. |
+| `dbt run` / `dbt build` (no flags) | `materialized_view` (implicit target) on a database without `EXCHANGE TABLES` support | Drops the MVs, rebuilds the target table, renames, and recreates the MVs. | Target table history (it's rebuilt from the MV SQL, or left empty with `catchup=False`), plus source inserts during the MV blind window. |
+| `--full-refresh` | `table`, `incremental`, `distributed_table`, `distributed_incremental` | Replaces the table with what the model SQL returns now. | All history the SQL can't reproduce, for example rows accumulated by an incremental model whose source data has expired. |
+| `--full-refresh` | `materialized_view` (implicit target) | Builds a new target table, drops the MVs, exchanges the tables, recreates the MVs, and drops the old target table. | Target table history. With `catchup=False` the new table starts **empty**. Source inserts during the blind window. |
+| `--full-refresh` | `materialized_view` (explicit target, `materialization_target_table()`) | Drops and recreates the MV. The target table isn't touched. | Source inserts during the blind window. With `catchup=True` (the default), the whole source is inserted again into a target that already holds it, so the target ends up with **duplicates**. Set `catchup=False` before a full refresh of an MV whose target is already populated. |
+| `--full-refresh` | `table` that is the target of dbt-managed MVs | Recreates the table. With `repopulate_from_mvs_on_full_refresh=True` it refills it from the MV SQL that's deployed in ClickHouse. | Everything, if `repopulate_from_mvs_on_full_refresh` is `False` (the default) and the model SQL doesn't reproduce the data. |
+| `on_schema_change='sync_all_columns'` or `mv_on_schema_change='sync_all_columns'` | `incremental`, `materialized_view`, MV target `table` | Runs `ALTER TABLE ... DROP COLUMN` for columns that are no longer in the model. With any other setting (`append_new_columns`, `fail`), removing a column from the model fails the run and the column is kept. With `incremental_strategy='legacy'`, removing a column fails the run with `NO_SUCH_COLUMN_IN_TABLE` whatever the setting, and the table is kept. | The data in the removed columns. |
+| `incremental_strategy='insert_overwrite'` | `incremental` | Replaces each partition that appears in the new data with `REPLACE PARTITION`. | All existing rows in those partitions. |
+| `dbt seed` | seeds | Truncates the table and reloads the CSV. | Rows not in the CSV. |
+| `dbt seed --full-refresh` | seeds | Drops and recreates the table. | Rows not in the CSV, and any manual table changes. |
+| `dbt snapshot` | snapshots | Rewrites the whole snapshot table into `<snapshot>__snapshot_upsert` and swaps it in. | Rows inserted into the snapshot table during the run. On databases without `EXCHANGE TABLES` support, the snapshot table is dropped before the rename. |
+| `dbt clone --full-refresh` | `table`-like models with a MergeTree engine | `CREATE OR REPLACE TABLE ... CLONE AS` the deferred relation. Without `--full-refresh`, dbt-core keeps existing tables. | The current contents of the target table. |
+| `dbt run --empty` | `table`, `distributed_table` | Rebuilds the tables with every `ref()` and `source()` returning zero rows. | All rows: the table is replaced with an empty one. Only use `--empty` against a development target. |
+| `dbt run --empty` | `materialized_view` | Updates the MV query with `ALTER TABLE ... MODIFY QUERY`, with every `source()` and `ref()` rendered as `(SELECT * FROM ... WHERE false LIMIT 0)`. | Every source insert until the next `dbt run` without `--empty`: the MV keeps running but writes no rows. |
+| Changing a model's `materialized` type | any | Replaces the existing object. Changing to `view` also drops the `<model>_mv` MV that points at the model. | The existing object's data. |
+
+The `full_refresh: false` model config makes dbt ignore `--full-refresh` for that model. It protects `incremental`, `materialized_view` and seed models. It **doesn't** stop a `table` model from being rebuilt on a normal `dbt run`.
+
+## How replacements work {#how-replacements-work}
+
+dbt-clickhouse never modifies a `table` in place. It builds a new table and swaps it in, then drops the old one. The swap uses one of two paths:
+
+- **Atomic exchange.** On databases whose engine supports `EXCHANGE TABLES` (for example `Atomic`, `Replicated` and `Shared`), dbt builds `<model>__dbt_backup`, runs `EXCHANGE TABLES <model>__dbt_backup AND <model>`, and drops `<model>__dbt_backup`, which now holds the old data. Readers never see a missing table.
+- **Rename.** Otherwise dbt builds `<model>__dbt_tmp`, renames `<model>` to `<model>__dbt_backup`, renames `<model>__dbt_tmp` to `<model>`, and drops the backup. Between the two renames `<model>` doesn't exist, and queries or inserts against it fail.
+
+`distributed_incremental` always uses the rename path. `distributed_table` exchanges the local table with an **empty** one and then inserts the data, so readers see an empty or partial table until the insert finishes.
+
+On every dbt invocation, dbt-clickhouse checks whether `EXCHANGE TABLES` works by creating and exchanging two `__dbt_exchange_test_*` tables. With `check_exchange: False` or `cluster_mode: True` in the profile, it skips the check and assumes the exchange works. The database engine still decides: an `Ordinary` database always uses the rename path.
+
+### Rows written during a run are lost {#concurrent-writes}
+
+The new table is built from the model SQL while the old table is still live. Anything inserted into the old table after the build starts, whether by an MV, an application or another job, ends up in the backup table, which is dropped after the swap. This applies to:
+
+- `table` and `distributed_table` models, on every run.
+- `incremental` models on `--full-refresh` or with the `legacy` strategy.
+- Implicit-target MV models on `--full-refresh`.
+- Snapshots, on every run.
+
+Pause writers before these runs, or don't point writers at dbt-managed `table` models.
+
+### Materialized views are blind while recreated {#mv-blind-window}
+
+A ClickHouse MV is an insert trigger. It only processes rows inserted into its source table while it exists. dbt-clickhouse drops and recreates MVs, leaving a window where source inserts are never processed, in these cases:
+
+- `dbt run --full-refresh` on any `materialized_view` model.
+- `dbt run` on an implicit-target `materialized_view` model when the database doesn't support `EXCHANGE TABLES`.
+- `dbt run` on an implicit-target model whose target table exists but whose MV is missing, for example because someone dropped it. dbt recreates the MV without running `catchup`, so source rows inserted while the MV was missing are never written to the target, whatever `catchup` is set to.
+
+On a normal `dbt run`, MVs are updated in place with `ALTER TABLE ... MODIFY QUERY` and aren't blind. See [materialized views](/integrations/connectors/data-ingestion/etl-tools/dbt/materialization-materialized-view#data-loss-active-ingestion) for full-refresh strategies that avoid empty or partial target tables.
+
+### Names that dbt-clickhouse drops without checking {#reserved-names}
+
+dbt-clickhouse runs `DROP ... IF EXISTS` on these names at the start or end of a run. It doesn't check who created them. Don't give your own tables names that end with these suffixes. The list reflects the current release; new materializations or strategies can add names.
+
+| Name | Dropped by |
+|---|---|
+| `<model>__dbt_backup`, `<model>__dbt_tmp` | `table`, `incremental`, `materialized_view`, `distributed_table`, `distributed_incremental` |
+| `<model>__dbt_new_data`, `<model>__dbt_new_data_<invocation_id>`, `<model>__dbt_distributed_new_data` | `incremental` and `distributed_incremental` with the `legacy`, `delete_insert`, `microbatch` and `insert_overwrite` strategies |
+| `<model>_temp` | `distributed_incremental` on a rebuild |
+| `<model>_local` (or the profile's `local_suffix`) and `<model>` | `distributed_table` and `distributed_incremental`, which drop and recreate both when the local table doesn't exist yet |
+| `<snapshot>__snapshot_upsert` | `dbt snapshot` |
+| `<model>_mv`, `<model>_<name>` for each `--<name>:begin` block | `materialized_view` |
+
+Every rename also drops whatever already has the destination name before renaming.
+
+### What dbt-clickhouse doesn't drop {#not-dropped}
+
+- **Removed models.** Deleting a model from the project leaves its table or MV in ClickHouse.
+- **Renamed MVs.** If you rename an MV (for example a `--<name>:begin` block), the old MV is left in place and keeps writing into the target table. dbt logs a warning asking you to drop it manually. Until you do, rows are written twice.
+- **Explicit target tables.** A `materialized_view` model with `materialization_target_table()` never drops its target table. Only the target table's own model can.
+
+## Planning checklist {#planning-checklist}
+
+Before running against an environment with data that you can't rebuild:
+
+1. **List the models the command selects.** `dbt ls --select <selector>`. `dbt build --full-refresh` with no `--select` refreshes everything.
+2. **Check each model against the [quick reference](#quick-reference).** Pay attention to `table` models that something else writes into, MV models, and anything with `--full-refresh`.
+3. **Protect data that can't be recomputed:**
+   - Set `full_refresh: false` on `incremental` and `materialized_view` models that accumulate history.
+   - Use `incremental` instead of `table` for data written by anything other than the model SQL.
+   - Keep `mv_on_schema_change` at its default (`fail`) on MV target tables.
+   - Use `on_schema_change='append_new_columns'` instead of `sync_all_columns` if columns must never be dropped. Removing a column from the model then fails the run instead of dropping the column.
+   - For MV targets, refill with `catchup=True` on the MV or `repopulate_from_mvs_on_full_refresh=True` on the target table, not both. Both together duplicate data. `catchup=True` also duplicates data on a `--full-refresh` of an explicit-target MV whose target is already populated.
+4. **Pause writers** into the affected tables, and inserts into MV source tables, for the duration of full refreshes.
+5. **Take a backup** of tables you're about to replace, for example `CREATE TABLE db.t_backup CLONE AS db.t` or `BACKUP TABLE`.
+6. **Check the SQL in a development target first.** dbt writes every statement it runs to `logs/dbt.log` (dbt v2 also writes them to `logs/query_log.sql`). Run `grep -iE "drop |exchange |rename |truncate |replace partition|drop column" logs/dbt.log` to see what a run destroyed.
+
+## dbt v2 differences {#dbt-v2}
+
+Tested with dbt v2 2.0.13, 2.0.14 and the 2.1.0b1 preview. Everything on this page applies to dbt v2 too, except:
+
+| Operation | dbt v2 behavior | Versions |
+|---|---|---|
+| `on_schema_change` on an `incremental` model with `incremental_strategy='append'`, including models with no `unique_key` and no strategy, which default to `append` | Schema changes aren't applied: no column is added, dropped or modified. When the number of columns changes, the run fails with `NUMBER_OF_COLUMNS_DOESNT_MATCH` and the table and its data are kept. A type change is ignored. With the other strategies, `on_schema_change` works as in v1. | 2.0.13 to 2.1.0b1 |
+| `dbt clone` | Tables are cloned as **views** over the deferred relation (`CREATE OR REPLACE VIEW ... AS SELECT * FROM ...`), not with `CLONE AS`, also into an empty schema. With `--full-refresh`, an existing target table is replaced by the view, so its data is lost, as in v1. 2.1.0b1 uses `CLONE AS` as v1 does. | 2.0.13, 2.0.14 |
+| `distributed_table`, `distributed_incremental` | With `cluster` set in the profile, the models fail with "To use distributed materialization cluster setting in dbt profile must be set", and `sharding_key` is rejected at parse time. Both work on 2.1.0b1, which matches v1 on this page. | 2.0.13, 2.0.14 |

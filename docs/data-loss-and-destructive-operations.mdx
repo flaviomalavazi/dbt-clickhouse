@@ -30,7 +30,7 @@ The behavior on this page was tested with `dbt-clickhouse` 1.10.4 on dbt Core 1.
 | `--full-refresh` | `materialized_view` (implicit target) | Builds a new target table, drops the MVs, exchanges the tables, recreates the MVs, and drops the old target table. | Target table history. With `catchup=False` the new table starts **empty**. Source inserts during the blind window. |
 | `--full-refresh` | `materialized_view` (explicit target, `materialization_target_table()`) | Drops and recreates the MV. The target table isn't touched. | Source inserts during the blind window. With `catchup=True` (the default), the whole source is inserted again into a target that already holds it, so the target ends up with **duplicates**. Set `catchup=False` before a full refresh of an MV whose target is already populated. |
 | `--full-refresh` | `table` that is the target of dbt-managed MVs | Recreates the table. With `repopulate_from_mvs_on_full_refresh=True` it refills it from the MV SQL that's deployed in ClickHouse. | Everything, if `repopulate_from_mvs_on_full_refresh` is `False` (the default) and the model SQL doesn't reproduce the data. |
-| `on_schema_change='sync_all_columns'` or `mv_on_schema_change='sync_all_columns'` | `incremental`, `materialized_view`, MV target `table` | Runs `ALTER TABLE ... DROP COLUMN` for columns that are no longer in the model. With any other setting (`append_new_columns`, `fail`), removing a column from the model fails the run and the column is kept. | The data in the removed columns. |
+| `on_schema_change='sync_all_columns'` or `mv_on_schema_change='sync_all_columns'` | `incremental`, `materialized_view`, MV target `table` | Runs `ALTER TABLE ... DROP COLUMN` for columns that are no longer in the model. With any other setting (`append_new_columns`, `fail`), removing a column from the model fails the run and the column is kept. With `incremental_strategy='legacy'`, removing a column fails the run with `NO_SUCH_COLUMN_IN_TABLE` whatever the setting, and the table is kept. | The data in the removed columns. |
 | `incremental_strategy='insert_overwrite'` | `incremental` | Replaces each partition that appears in the new data with `REPLACE PARTITION`. | All existing rows in those partitions. |
 | `dbt seed` | seeds | Truncates the table and reloads the CSV. | Rows not in the CSV. |
 | `dbt seed --full-refresh` | seeds | Drops and recreates the table. | Rows not in the CSV, and any manual table changes. |
@@ -113,10 +113,10 @@ Before running against an environment with data that you can't rebuild:
 
 ## dbt v2 differences {#dbt-v2}
 
-Tested with dbt v2 2.0.13. Everything on this page applies to dbt v2 too, except:
+Tested with dbt v2 2.0.13, 2.0.14 and the 2.1.0b1 preview. Everything on this page applies to dbt v2 too, except:
 
-| Operation | dbt v2 behavior |
-|---|---|
-| `on_schema_change='sync_all_columns'` with a column removed from the model | The column isn't dropped. The run fails with `NUMBER_OF_COLUMNS_DOESNT_MATCH`, and the table and its data are kept. |
-| `dbt clone --full-refresh` | The target table is replaced with a **view** over the deferred relation (`CREATE OR REPLACE VIEW ... AS SELECT * FROM ...`), not cloned with `CLONE AS`. The target table's data is lost, as in v1. |
-| `distributed_table`, `distributed_incremental` | Not verified. With `cluster` set in the profile, the models fail with "To use distributed materialization cluster setting in dbt profile must be set", so they don't run. |
+| Operation | dbt v2 behavior | Versions |
+|---|---|---|
+| `on_schema_change` on an `incremental` model with `incremental_strategy='append'`, including models with no `unique_key` and no strategy, which default to `append` | Schema changes aren't applied: no column is added, dropped or modified. When the number of columns changes, the run fails with `NUMBER_OF_COLUMNS_DOESNT_MATCH` and the table and its data are kept. A type change is ignored. With the other strategies, `on_schema_change` works as in v1. | 2.0.13 to 2.1.0b1 |
+| `dbt clone` | Tables are cloned as **views** over the deferred relation (`CREATE OR REPLACE VIEW ... AS SELECT * FROM ...`), not with `CLONE AS`, also into an empty schema. With `--full-refresh`, an existing target table is replaced by the view, so its data is lost, as in v1. 2.1.0b1 uses `CLONE AS` as v1 does. | 2.0.13, 2.0.14 |
+| `distributed_table`, `distributed_incremental` | With `cluster` set in the profile, the models fail with "To use distributed materialization cluster setting in dbt profile must be set", and `sharding_key` is rejected at parse time. Both work on 2.1.0b1, which matches v1 on this page. | 2.0.13, 2.0.14 |
